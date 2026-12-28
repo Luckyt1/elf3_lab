@@ -63,7 +63,7 @@ class BaseSceneCfg:
 class RobotCfg:
     actor_obs_history_length: int = 10
     critic_obs_history_length: int = 10
-    action_scale: float | list = 0.25  # 支持单一值或逐关节列表
+    action_scale: float | list | dict[str, float] = 0.25  # 支持单一值或逐关节列表
     terminate_contacts_body_names: list = []
     feet_body_names: list = []
 

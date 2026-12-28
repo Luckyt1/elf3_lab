@@ -45,6 +45,8 @@ from rsl_rl.utils import AMPLoaderDisplay
 
 
 class Elf3Env(VecEnv):
+    velocity_command_type = UniformVelocityCommand
+
     def __init__(
         self,
         # cfg: (
@@ -90,7 +92,8 @@ class Elf3Env(VecEnv):
         )
         self.sim = SimulationContext(sim_cfg)
 
-        scene_cfg = SceneCfg(config=cfg.scene, physics_dt=self.physics_dt, step_dt=self.step_dt)
+        scene_cfg = SceneCfg(config=cfg.scene, physics_dt=self.physics_dt, step_dt=self.step_dt,
+                             local_materials=getattr(cfg, "xmz_model", False))
         self.scene = InteractiveScene(scene_cfg)
         self.sim.reset()
 
@@ -117,7 +120,7 @@ class Elf3Env(VecEnv):
             debug_vis=self.cfg.commands.debug_vis,
             ranges=self.cfg.commands.ranges,
         )
-        self.command_generator = UniformVelocityCommand(cfg=command_cfg, env=self)
+        self.command_generator = self.velocity_command_type(cfg=command_cfg, env=self)
         self.reward_manager = RewardManager(self.cfg.reward, self)
 
         self.init_buffers()
@@ -143,8 +146,11 @@ class Elf3Env(VecEnv):
         self.clip_obs = self.cfg.normalization.clip_observations
 
         # 支持标量或逐关节列表的action_scale
-        if isinstance(self.cfg.robot.action_scale, (list, tuple)):
-            self.action_scale = torch.tensor(self.cfg.robot.action_scale, dtype=torch.float, device=self.device)
+        scale = self.cfg.robot.action_scale
+        if isinstance(scale, dict):
+            scale = [scale[name] for name in self.robot.joint_names]
+        if isinstance(scale, (list, tuple)):
+            self.action_scale = torch.tensor(scale, dtype=torch.float, device=self.device)
         else:
             self.action_scale = self.cfg.robot.action_scale
         self.action_buffer = DelayBuffer(
@@ -430,6 +436,8 @@ class Elf3Env(VecEnv):
         )
 
 
+    observed_joint_ids: tuple[int, ...] | None = None
+
     def compute_current_observations(self):
         robot = self.robot
         # print("robot data default joint pos:", robot.data.default_joint_pos)#默认关节位置
@@ -442,6 +450,10 @@ class Elf3Env(VecEnv):
         joint_pos = robot.data.joint_pos - robot.data.default_joint_pos
         joint_vel = robot.data.joint_vel - robot.data.default_joint_vel
         action = self.action_buffer._circular_buffer.buffer[:, -1, :]
+        if self.observed_joint_ids is not None:
+            joint_pos = joint_pos[:, self.observed_joint_ids]
+            joint_vel = joint_vel[:, self.observed_joint_ids]
+            action = action[:, self.observed_joint_ids]
         root_lin_vel = robot.data.root_lin_vel_b
         feet_contact = torch.max(torch.norm(net_contact_forces[:, :, self.feet_cfg.body_ids], dim=-1), dim=1)[0] > 0.5
 
@@ -450,9 +462,9 @@ class Elf3Env(VecEnv):
                 ang_vel * self.obs_scales.ang_vel,  # 3
                 projected_gravity * self.obs_scales.projected_gravity,  # 3
                 command * self.obs_scales.commands,  # 3
-                joint_pos * self.obs_scales.joint_pos,  # 29
-                joint_vel * self.obs_scales.joint_vel,  # 29
-                action * self.obs_scales.actions,  # 29
+                joint_pos * self.obs_scales.joint_pos,
+                joint_vel * self.obs_scales.joint_vel,
+                action * self.obs_scales.actions,
                 # torch.sin(2 * torch.pi * self.gait_phase),  # 2
                 # torch.cos(2 * torch.pi * self.gait_phase),  # 2
                 # self.phase_ratio,  # 2
@@ -535,11 +547,14 @@ class Elf3Env(VecEnv):
         self.scene.write_data_to_sim()
         self.sim.forward()
 
+    def action_targets(self):
+        return self.action * self.action_scale + self.robot.data.default_joint_pos
+
     def step(self, actions: torch.Tensor):
         delayed_actions = self.action_buffer.compute(actions)
         self.action = torch.clip(delayed_actions, -self.clip_actions, self.clip_actions).to(self.device)
 
-        processed_actions = self.action * self.action_scale + self.robot.data.default_joint_pos
+        processed_actions = self.action_targets()
 
         self.avg_feet_force_per_step = torch.zeros(
             self.num_envs, len(self.feet_cfg.body_ids), dtype=torch.float, device=self.device, requires_grad=False
@@ -623,11 +638,12 @@ class Elf3Env(VecEnv):
             noise_vec[:3] = noise_scales.ang_vel * self.obs_scales.ang_vel        #3   
             noise_vec[3:6] = noise_scales.projected_gravity * self.obs_scales.projected_gravity     #3
             noise_vec[6:9] = 0      #commands no noise        #3   
-            noise_vec[9 : 9 + self.num_actions] = noise_scales.joint_pos * self.obs_scales.joint_pos      #29
-            noise_vec[9 + self.num_actions : 9 + self.num_actions * 2] = ( #29
-                noise_scales.joint_vel * self.obs_scales.joint_vel
-            )
-            noise_vec[9 + self.num_actions * 2 : 9 + self.num_actions * 3] = 0.0  #actions no noise   #29
+            num_observed_joints = (self.num_actions if self.observed_joint_ids is None
+                                   else len(self.observed_joint_ids))
+            position_end = 9 + num_observed_joints
+            velocity_end = position_end + num_observed_joints
+            noise_vec[9:position_end] = noise_scales.joint_pos * self.obs_scales.joint_pos
+            noise_vec[position_end:velocity_end] = noise_scales.joint_vel * self.obs_scales.joint_vel
             # noise_vec[9 + self.num_actions * 3 : 15 + self.num_actions * 3] = 0.0  #gait phase sin no noise   #6
             
             self.noise_scale_vec = noise_vec

@@ -25,6 +25,22 @@ from torch.distributions import Normal
 from rsl_rl.utils import resolve_nn_activation
 
 
+class _MaskedActionHead(nn.Linear):
+    """Retain the full action layout for inference and export."""
+
+    def __init__(self, in_features, out_features, active_indices):
+        super().__init__(in_features, out_features)
+        frozen = torch.ones(out_features, dtype=torch.bool)
+        frozen[active_indices] = False
+        self.register_buffer("frozen", frozen, persistent=False)
+        with torch.no_grad():
+            self.weight[frozen] = 0.0
+            self.bias[frozen] = 0.0
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return nn.functional.linear(features, self.weight, self.bias).masked_fill(self.frozen, 0.0)
+
+
 class ActorCritic(nn.Module):
     is_recurrent = False
 
@@ -38,6 +54,7 @@ class ActorCritic(nn.Module):
         activation="elu",
         init_noise_std=1.0,
         noise_std_type: str = "scalar",
+        policy_action_indices: list[int] | tuple[int, ...] | None = None,
         **kwargs,
     ):
         if kwargs:
@@ -47,6 +64,13 @@ class ActorCritic(nn.Module):
             )
         super().__init__()
         activation = resolve_nn_activation(activation)
+        indices = None
+        if policy_action_indices is not None:
+            indices = torch.tensor(policy_action_indices, dtype=torch.long)
+            if (indices.numel() == 0 or indices.unique().numel() != indices.numel()
+                    or torch.any(indices < 0) or torch.any(indices >= num_actions)):
+                raise ValueError("Policy action indices must be distinct and within the action layout")
+        self.register_buffer("policy_action_indices", indices, persistent=False)
 
         mlp_input_dim_a = num_actor_obs
         mlp_input_dim_c = num_critic_obs
@@ -56,7 +80,11 @@ class ActorCritic(nn.Module):
         actor_layers.append(activation)
         for layer_index in range(len(actor_hidden_dims)):
             if layer_index == len(actor_hidden_dims) - 1:
-                actor_layers.append(nn.Linear(actor_hidden_dims[layer_index], num_actions))
+                if indices is None:
+                    action_head = nn.Linear(actor_hidden_dims[layer_index], num_actions)
+                else:
+                    action_head = _MaskedActionHead(actor_hidden_dims[layer_index], num_actions, indices)
+                actor_layers.append(action_head)
             else:
                 actor_layers.append(nn.Linear(actor_hidden_dims[layer_index], actor_hidden_dims[layer_index + 1]))
                 actor_layers.append(activation)
@@ -128,6 +156,9 @@ class ActorCritic(nn.Module):
         else:
             raise ValueError(f"Unknown standard deviation type: {self.noise_std_type}. Should be 'scalar' or 'log'")
         # create distribution
+        if self.policy_action_indices is not None:
+            mean = mean.index_select(-1, self.policy_action_indices)
+            std = std.index_select(-1, self.policy_action_indices)
         self.distribution = Normal(mean, std)
 
     def act(self, observations, **kwargs):

@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 class SceneCfg(InteractiveSceneCfg):
     """Configuration for a cart-pole scene."""
 
-    def __init__(self, config: "BaseSceneCfg", physics_dt, step_dt):
+    def __init__(self, config: "BaseSceneCfg", physics_dt, step_dt, *, local_materials=False):
         super().__init__(num_envs=config.num_envs, env_spacing=config.env_spacing)
 
         self.terrain = TerrainImporterCfg(
@@ -52,7 +52,8 @@ class SceneCfg(InteractiveSceneCfg):
                 static_friction=1.0,
                 dynamic_friction=1.0,
             ),
-            visual_material=sim_utils.MdlFileCfg(
+            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.22, 0.25, 0.28))
+            if local_materials else sim_utils.MdlFileCfg(
                 mdl_path=f"{ISAACLAB_NUCLEUS_DIR}/Materials/TilesMarbleSpiderWhiteBrickBondHoned/TilesMarbleSpiderWhiteBrickBondHoned.mdl",
                 project_uvw=True,
                 texture_scale=(0.25, 0.25),
@@ -74,7 +75,7 @@ class SceneCfg(InteractiveSceneCfg):
             prim_path="/World/skyLight",
             spawn=sim_utils.DomeLightCfg(
                 intensity=750.0,
-                texture_file=(
+                texture_file=None if local_materials else (
                     f"{ISAAC_NUCLEUS_DIR}/Materials/Textures/Skies/PolyHaven/kloofendal_43d_clear_puresky_4k.hdr"
                 ),
             ),

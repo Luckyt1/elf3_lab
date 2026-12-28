@@ -1,103 +1,74 @@
-# TienKung-Lab
-tglab for bxi-elf3
+# ELF3 半身控制（质心随机化版本）· `walk_elf3_modelhand`
 
-## Installation
-TienKung-Lab is built with Cuda121，IsaacSim 4.5.0 and IsaacLab 2.1.0.
+本分支归档了来自 `5630` 训练主机的 **ELF3 半身控制 · 质心随机化版本（任务 `walk_elf3_modelhand`）** 完整训练代码、31 自由度 `elf3_modelhand` 资产、AMP 专家动作库，以及对齐 MuJoCo 关节电枢惯量（armature）后训练完成的第 **49,999** 轮检查点与部署策略。
 
-- Install Isaac Lab 
+策略仅控制 **腰部 3 + 双腿 12 = 15 个关节**（50 Hz 控制周期 / 200 Hz 物理仿真），双臂 14 个关节与头部 2 个关节保持固定且不进入策略观测（Actor 每帧 54 维观测，堆叠 10 帧共 **540 维输入**）。训练中通过 **躯干五段姿态耦合质心随机化 + 双臂 14 连杆独立局部质心随机化**，使下肢半身控制器无需读取上肢编码器即可抵抗上肢伸展、高举、后摆及挂载灵巧手带来的重心偏移。
 
-```bash
-cd TienKung-Lab
-git clone https://github.com/isaac-sim/IsaacLab.git
-cd IsaacLab
-git checkout v2.1.0
+| 内容 | 文件 |
+| --- | --- |
+| 任务与质心随机化配置 | [ELF3 ModelHand 任务配置](legged_lab/envs/elf3/modelhand_walk_cfg.py) · [半身动作掩码与耦合质心随机化实现](legged_lab/envs/xmz/walk_env.py) · [基础质心与双臂连杆随机化](legged_lab/envs/xmz/walk_cfg.py) · [专项奖励项](legged_lab/mdp/rewards_elf3.py) |
+| 训练与导出入口 | [训练脚本](legged_lab/scripts/train.py) · [回放与 ONNX 部署导出脚本](legged_lab/scripts/play.py) · [AMP 训练器](rsl_rl/rsl_rl/runners/amp_on_policy_runner.py) · [AMP-PPO](rsl_rl/rsl_rl/algorithms/amp_ppo.py) |
+| 机器人资产与动作数据 | [31 自由度 ELF3 ModelHand 资产与电枢参数](legged_lab/assets/elf3_modelhand/__init__.py) · [URDF 与网格](legged_lab/assets/elf3_modelhand/urdf/) · [AMP 行走专家动作库](data/elf3_amp_v4/tienkung/WalkandRun/) |
+| 第 49,999 轮模型与配置 | [完整检查点 `model_49999.pt`](logs/walk_elf3_modelhand/2026-12-10_15-34-55_armature_mujoco/model_49999.pt) · [部署 `policy.onnx`（内嵌关节元数据）](logs/walk_elf3_modelhand/2026-12-10_15-34-55_armature_mujoco/exported/policy.onnx) · [TorchScript `policy.pt`](logs/walk_elf3_modelhand/2026-12-10_15-34-55_armature_mujoco/exported/policy.pt) · [开训参数快照 `params/`](logs/walk_elf3_modelhand/2026-12-10_15-34-55_armature_mujoco/params/) |
 
-conda create -n tglab python=3.10
-conda activate tglab
+---
 
-#cuda121
-pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
-#pip install pillow==11.3.0 --force-reinstall
+## 核心配置摘要
 
-#isaacsim install
-pip install --upgrade pip setuptools wheel
-pip install 'isaacsim[all,extscache]==4.5.0' --extra-index-url https://pypi.nvidia.com
+1. **质心与质量域随机化（`startup`）**：
+   - **躯干 `torso_link` 耦合 X/Z 质心偏移**（`randomize_torso_com_for_arm_reach`）：将实测 ELF3 不同上肢姿态引起的整机 X/Z 质心偏移按 `(整机总质量 / torso_link 质量)` 折算并分段线性插值写入 `torso_link`，覆盖后摆 `(-0.05570, 0.04908)`、`(-0.04086, 0.01108)` m → 垂臂 `(-0.00349, -0.00531)` m → 默认 `(0, 0)` → 前平举 `(0.05090, 0.04690)` m → 高举 `(0.04430, 0.07369)`、`(0.02519, 0.09360)` m；同时在横向 Y 轴均匀采样 `(-0.02, +0.02)` m。
+   - **双臂 14 连杆局部质心随机化**：左右臂共 14 个连杆各自在 `x, y, z` 三轴独立均匀采样 `(-0.01, +0.01)` m。
+   - **质量与外推扰动**：`torso_link` 质量附加 `(-5.0, +5.0)` kg；训练期间每 `6–12` s 施加水平速度推扰 `vx, vy ∈ (-1.5, +1.5)` m/s。
+2. **速度指令与步态奖励**：
+   - 常规速度范围 `vx ∈ (-0.55, 1.0)` m/s、`vy ∈ (-0.4, 0.4)` m/s、`wz ∈ (-1.05, 1.05)` rad/s；在移动指令中额外混入 `12.5%` 纯低速前向（`0.15–0.35` m/s）与 `12.5%` 纯侧移（`0.15–0.30` m/s）。
+   - 增加足底滚转支撑约束 `FeetSupportRoll` 与零速站立膝踝静默惩罚 `StandKneeAnkleVelocity`。
 
-#isaacsim test
-isaacsim isaacsim.exp.full.kit
+---
 
-#isaaclab install
-sudo apt install cmake build-essential
-./isaaclab.sh --install
+## 环境与使用
 
-#isaaclab test
-./isaaclab.sh -p scripts/tutorials/00_sim/create_empty.py
-
-```
-
-- Using a python interpreter that has Isaac Lab installed, install the library
+激活已安装 Isaac Sim（4.5 / 5.0）、Isaac Lab（2.1 / 2.2）与 PyTorch 的 Python 环境，进入仓库根目录并将本仓库及内置 `rsl_rl` 加入 `PYTHONPATH`（或以 `pip install -e ./rsl_rl && pip install -e .` 安装）：
 
 ```bash
-cd TienKung-Lab
-pip install -e .
+export PYTHONPATH="$PWD:$PWD/rsl_rl${PYTHONPATH:+:$PYTHONPATH}"
 ```
-- Install the rsl-rl library
+
+### 1. 从零开始训练
 
 ```bash
-cd TienKung-Lab/rsl_rl
-pip install -e .
+python legged_lab/scripts/train.py \
+  --task walk_elf3_modelhand \
+  --headless --num_envs 4096 --seed 42 \
+  --max_iterations 50000 --run_name armature_mujoco
 ```
 
-
-## Usage
-
-### Train
-
-Train the policy using AMP expert data from elf3/datasets/motion_amp_expert.
+### 2. 从已归档的第 49,999 轮继续训练
 
 ```bash
-python legged_lab/scripts/train.py --task=walk_elf3 --headless --logger=tensorboard --num_envs=4096
+python legged_lab/scripts/train.py \
+  --task walk_elf3_modelhand \
+  --headless --num_envs 4096 --seed 42 \
+  --resume True \
+  --load_run 2026-12-10_15-34-55_armature_mujoco \
+  --checkpoint model_49999.pt \
+  --max_iterations 20000
 ```
 
-### Play
-
-Run the trained policy.
+### 3. 回放策略或重新导出部署 ONNX
 
 ```bash
-python legged_lab/scripts/play.py --task=walk_elf3 --num_envs=200
+# 可视化回放
+python legged_lab/scripts/play.py \
+  --task walk_elf3_modelhand \
+  --num_envs 16 \
+  --load_run 2026-12-10_15-34-55_armature_mujoco \
+  --checkpoint model_49999.pt
+
+# 仅无头导出 exported/policy.onnx 与 exported/policy.pt
+python legged_lab/scripts/play.py \
+  --task walk_elf3_modelhand \
+  --headless --num_envs 1 \
+  --load_run 2026-12-10_15-34-55_armature_mujoco \
+  --checkpoint model_49999.pt \
+  --export-only
 ```
-
-### Sim2Sim(MuJoCo)
-
-Evaluate the trained policy in MuJoCo to perform cross-simulation validation.
-
-Exported_policy/ contains pretrained policies provided by the project. When using the play script, trained policy is exported automatically and saved to path like logs/run/[timestamp]/exported/policy.pt.
-```bash
-python legged_lab/scripts/amp_sim2sim_lite.py --policy logs/walk/2026-03-02_00-47-51/exported/policy.onnx
-```
-
-### TensorBoard
-
-```bash
-tensorboard --port=6006 --samples_per_plugin scalars=999999 --logdir logs/walk/
-```
-
-
-### Motion Retargeting
-
-```bash
-git clone https://github.com/MelodyAI/GMR.git
-```
-
-### gmr_to_visualization
-
-```bash
-python legged_lab/scripts/gmr_data_conversion.py --input_pkl legged_lab/envs/elf3/datasets/amp/walk_run.pkl --output_txt legged_lab/envs/elf3/datasets/motion_visualization/walk.txt
-```
-
-### visaul_to_amp_expert
-
-```bash
-python legged_lab/scripts/play_amp_animation.py --task=walk_elf3 --num_envs=1 --save_path legged_lab/envs/elf3/datasets/motion_amp_expert/walk.txt --fps 30.0
-```
-

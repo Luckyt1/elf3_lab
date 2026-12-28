@@ -24,7 +24,7 @@ import isaaclab.utils.math as math_utils
 import torch
 import math
 from isaaclab.assets import Articulation
-from isaaclab.managers import SceneEntityCfg
+from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 from isaaclab.sensors import ContactSensor
 
 if TYPE_CHECKING:
@@ -33,7 +33,12 @@ if TYPE_CHECKING:
 
 
 def track_lin_vel_xy_yaw_frame_exp(
-    env: BaseEnv | Elf3Env, std: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+    env: BaseEnv | Elf3Env,
+    std: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    *,
+    low_speed_range: tuple[float, float] | None = None,
+    low_speed_std: float = 0.25,
 ) -> torch.Tensor:
     """Tracks the desired linear velocity (XY plane), calculated in the yaw coordinate system.
     
@@ -45,20 +50,26 @@ def track_lin_vel_xy_yaw_frame_exp(
         env: environment instance
         std: standard deviation, controls the decay rate of rewards
         asset_cfg: asset configuration (default uses robot)
-        
+        low_speed_range: optional inclusive interval for commanded XY speed magnitude
+        low_speed_std: standard deviation used within that interval
+
     Return:
         torch.Tensor: Line speed tracking reward, shape is [num_envs]
     """
     asset: Articulation = env.scene[asset_cfg.name]
     # 将全局线速度转换到偏航坐标系
-    vel_yaw = math_utils.quat_rotate_inverse(
+    vel_yaw = math_utils.quat_apply_inverse(
         math_utils.yaw_quat(asset.data.root_quat_w), asset.data.root_lin_vel_w[:, :3]
     )
-    # 计算XY平面速度误差的平方和
-    lin_vel_error = torch.sum(torch.square(env.command_generator.command[:, :2] - vel_yaw[:, :2]), dim=1)
-    # 使用指数衰减函数：误差越小，奖励越接近1
-    # return torch.exp(-lin_vel_error / std**2) * (zero_flag)
-    return torch.exp(-lin_vel_error / std**2)
+    command_xy = env.command_generator.command[:, :2]
+    lin_vel_error = (command_xy - vel_yaw[:, :2]).square().sum(dim=1)
+    variance = std**2
+    if low_speed_range is not None:
+        command_speed = command_xy.norm(dim=1)
+        minimum, maximum = low_speed_range
+        low_speed = (command_speed >= minimum) & (command_speed <= maximum)
+        variance = torch.where(low_speed, low_speed_std**2, variance)
+    return torch.exp(-lin_vel_error / variance)
 
 
 def track_ang_vel_z_world_exp(
@@ -120,155 +131,6 @@ def ang_vel_xy_l2(env: BaseEnv | Elf3Env, asset_cfg: SceneEntityCfg = SceneEntit
     return torch.sum(torch.square(asset.data.root_ang_vel_b[:, :2]), dim=1)
 
 
-def base_height_l2(
-    env: BaseEnv | Elf3Env, target_height: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
-) -> torch.Tensor:
-    """Penalize root height error to bias training toward stable upright motion."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    return torch.square(asset.data.root_pos_w[:, 2] - target_height)
-
-
-def base_height_range_l2(
-    env: BaseEnv | Elf3Env,
-    min_height: float,
-    max_height: float,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize root height only outside an allowed range."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    height = asset.data.root_pos_w[:, 2]
-    below = torch.clamp(min_height - height, min=0.0)
-    above = torch.clamp(height - max_height, min=0.0)
-    return torch.square(below) + torch.square(above)
-
-
-def stand_base_velocity_l2(
-    env: BaseEnv | Elf3Env,
-    command_threshold: float = 0.12,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize base drift and yaw motion only when the command is near zero."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    lin_vel_xy = torch.sum(torch.square(asset.data.root_lin_vel_b[:, :2]), dim=1)
-    yaw_vel = torch.square(asset.data.root_ang_vel_b[:, 2])
-    return (lin_vel_xy + 0.5 * yaw_vel) * stand_mask
-
-
-def stand_base_stability_exp(
-    env: BaseEnv | Elf3Env,
-    std: float = 0.35,
-    command_threshold: float = 0.12,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Reward low base drift and yaw speed when the command asks the robot to stand."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    lin_vel_xy = torch.sum(torch.square(asset.data.root_lin_vel_b[:, :2]), dim=1)
-    yaw_vel = torch.square(asset.data.root_ang_vel_b[:, 2])
-    error = lin_vel_xy + 0.5 * yaw_vel
-    return torch.exp(-error / std**2) * stand_mask
-
-
-def stand_base_displacement_l2(
-    env: BaseEnv | Elf3Env,
-    command_threshold: float = 0.12,
-    max_displacement: float = 0.5,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize drifting away from the reset location while standing."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    if not hasattr(env, "episode_start_root_xy"):
-        return torch.zeros(asset.data.root_pos_w.shape[0], device=asset.data.root_pos_w.device)
-    displacement = torch.norm(asset.data.root_pos_w[:, :2] - env.episode_start_root_xy, dim=1)
-    return torch.square(displacement / max(max_displacement, 1e-6)) * stand_mask
-
-
-def stand_base_center_exp(
-    env: BaseEnv | Elf3Env,
-    std: float = 0.25,
-    command_threshold: float = 0.12,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Reward root/approximate COM staying close to the reset XY position while standing."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    if not hasattr(env, "episode_start_root_xy"):
-        return torch.zeros(asset.data.root_pos_w.shape[0], device=asset.data.root_pos_w.device)
-    displacement = torch.norm(asset.data.root_pos_w[:, :2] - env.episode_start_root_xy, dim=1)
-    return torch.exp(-torch.square(displacement) / max(std, 1e-6) ** 2) * stand_mask
-
-
-def stand_base_yaw_drift_l2(
-    env: BaseEnv | Elf3Env,
-    command_threshold: float = 0.12,
-    max_yaw: float = 0.5,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize base yaw drifting away from the reset heading while standing."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    if not hasattr(env, "episode_start_root_yaw"):
-        return torch.zeros(asset.data.root_quat_w.shape[0], device=asset.data.root_quat_w.device)
-    quat = asset.data.root_quat_w
-    current_yaw = torch.atan2(
-        2.0 * (quat[:, 3] * quat[:, 2] + quat[:, 0] * quat[:, 1]),
-        quat[:, 3] * quat[:, 3] + quat[:, 0] * quat[:, 0] - quat[:, 1] * quat[:, 1] - quat[:, 2] * quat[:, 2],
-    )
-    yaw_error = current_yaw - env.episode_start_root_yaw
-    yaw_error = torch.atan2(torch.sin(yaw_error), torch.cos(yaw_error))
-    return torch.square(yaw_error / max(max_yaw, 1e-6)) * stand_mask
-
-
-def stand_feet_contact(
-    env: BaseEnv | Elf3Env,
-    sensor_cfg: SceneEntityCfg,
-    command_threshold: float = 0.12,
-) -> torch.Tensor:
-    """Reward keeping both feet loaded when the command asks the robot to stand."""
-    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    contact = torch.max(torch.norm(contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids], dim=-1), dim=1)[0]
-    contact = contact > 1.0
-    return torch.mean(contact.float(), dim=1) * stand_mask
-
-
-def feet_force_below_threshold(
-    env: BaseEnv | Elf3Env,
-    sensor_cfg: SceneEntityCfg,
-    threshold: float = 50.0,
-    command_threshold: float = 0.12,
-) -> torch.Tensor:
-    """Penalize feet whose vertical contact force is below a minimum value while standing."""
-    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    force_z = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, 2].clamp(min=0.0)
-    force_deficit = torch.clamp(threshold - force_z, min=0.0) / max(threshold, 1.0)
-    return torch.mean(force_deficit, dim=1) * stand_mask
-
-
 def energy(env: BaseEnv | Elf3Env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Penalty energy consumption.
     
@@ -282,8 +144,7 @@ def energy(env: BaseEnv | Elf3Env, asset_cfg: SceneEntityCfg = SceneEntityCfg("r
         torch.Tensor: Energy consumption penalty, shape is [num_envs]
     """
     asset: Articulation = env.scene[asset_cfg.name]
-    joint_power = asset.data.applied_torque[:, asset_cfg.joint_ids] * asset.data.joint_vel[:, asset_cfg.joint_ids]
-    reward = torch.norm(torch.abs(joint_power), dim=-1)
+    reward = torch.norm(torch.abs(asset.data.applied_torque * asset.data.joint_vel), dim=-1)
     return reward
 
 
@@ -337,30 +198,6 @@ def action_smoothness(env: BaseEnv | Elf3Env) -> torch.Tensor:
     
     # 返回总平滑度得分（值越小表示动作越平滑）
     return term_1 + term_2 + term_3
-
-
-def joint_vel_l2(env: BaseEnv | Elf3Env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
-    """Penalize joint velocity for selected joints."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    return torch.sum(torch.square(asset.data.joint_vel[:, asset_cfg.joint_ids]), dim=1)
-
-
-def leg_action_rate_l2(env: Elf3Env) -> torch.Tensor:
-    """Penalize action changes on leg joints only."""
-    leg_joint_ids = env.left_leg_ids + env.right_leg_ids
-    buf = env.action_buffer._circular_buffer.buffer
-    if hasattr(env, "policy_joint_ids") and env.action.shape[1] == len(env.policy_joint_ids):
-        action_ids = [env.policy_joint_ids.index(joint_id) for joint_id in leg_joint_ids]
-    else:
-        action_ids = leg_joint_ids
-    return torch.sum(torch.square(buf[:, -1, action_ids] - buf[:, -2, action_ids]), dim=1)
-
-
-def _action_by_joint_ids(env: Elf3Env, joint_ids: list[int]) -> torch.Tensor:
-    if hasattr(env, "policy_joint_ids") and env.action.shape[1] == len(env.policy_joint_ids):
-        action_ids = [env.policy_joint_ids.index(joint_id) for joint_id in joint_ids]
-        return env.action[:, action_ids]
-    return env.action[:, joint_ids]
 
 def undesired_contacts(env: BaseEnv | Elf3Env, threshold: float, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Punishes unwanted body parts for touching the ground.
@@ -435,13 +272,84 @@ def feet_orientation_l2(env: Elf3Env,
     num_feet = len(sensor_cfg.body_ids)
     
     feet_quat = asset.data.body_quat_w[:, sensor_cfg.body_ids, :]   # shape: (N, M, 4)
-    feet_proj_g = math_utils.quat_rotate_inverse(
+    feet_proj_g = math_utils.quat_apply_inverse(
         feet_quat, 
         asset.data.GRAVITY_VEC_W.unsqueeze(1).expand(-1, num_feet, -1)  # shape: (N, M, 3)
     )
     feet_proj_g_xy_square = torch.sum(torch.square(feet_proj_g[:, :, :2]), dim=-1)  # shape: (N, M)
     
     return torch.sum(feet_proj_g_xy_square * in_contact, dim=-1)  # shape: (N, )
+
+class _SustainedFootSupport(ManagerTermBase):
+    """Track consecutive loaded control steps independently for each foot."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._loaded_steps = None
+        self._force_threshold = None
+
+    def reset(self, env_ids=None):
+        if self._loaded_steps is not None:
+            self._loaded_steps[slice(None) if env_ids is None else env_ids] = 0
+
+    def _support_mask(self, env, robot, forces, min_load_fraction, min_support_time_s):
+        if self._force_threshold is None:
+            # Read the masses after startup randomization has been applied.
+            mass = robot.root_physx_view.get_masses().sum(dim=-1, keepdim=True).to(self.device)
+            self._force_threshold = mass * math.hypot(*env.sim.cfg.gravity) * min_load_fraction
+            self._loaded_steps = torch.zeros_like(forces[:, 0, :, 2], dtype=torch.int32)
+
+        support_steps = math.ceil(min_support_time_s / env.step_dt)
+        loaded = forces[..., 2].amin(dim=1) >= self._force_threshold
+        self._loaded_steps.copy_(torch.where(loaded, (self._loaded_steps + 1).clamp_max(support_steps), 0))
+
+        return self._loaded_steps >= support_steps
+
+
+class FeetSupportRoll(_SustainedFootSupport):
+    """Penalize lateral sole tilt during sustained weight bearing."""
+
+    def __call__(
+        self, env, asset_cfg: SceneEntityCfg, sensor_cfg: SceneEntityCfg,
+        min_load_fraction: float, min_support_time_s: float, tolerance_deg: float, scale_deg: float,
+    ) -> torch.Tensor:
+        robot: Articulation = env.scene[asset_cfg.name]
+        sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+        # These are sums of normal contact forces, without tangential friction forces.
+        forces = sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
+        support = self._support_mask(env, robot, forces, min_load_fraction, min_support_time_s)
+
+        # Sum the recent load normals and express that direction in each foot's link frame.
+        local_normal = math_utils.quat_apply_inverse(
+            robot.data.body_link_quat_w[:, asset_cfg.body_ids],
+            forces.sum(dim=1),
+        )
+        roll = torch.atan2(local_normal[..., 1], local_normal[..., 2]).abs()
+        excess = (roll - math.radians(tolerance_deg)).clamp_min(0.0) / math.radians(scale_deg)
+        return (excess.clamp_max(2.0).square() * support).sum(dim=1)
+
+
+class StandKneeAnkleVelocity(_SustainedFootSupport):
+    """Penalize knee and ankle pitch movement in stance under near-zero commands."""
+
+    def __call__(
+        self, env, asset_cfg: SceneEntityCfg, sensor_cfg: SceneEntityCfg,
+        min_load_fraction: float, min_support_time_s: float, linear_command_threshold: float,
+        yaw_command_threshold: float, velocity_deadband: float, velocity_scale: float,
+    ) -> torch.Tensor:
+        robot: Articulation = env.scene[asset_cfg.name]
+        sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+        forces = sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
+        feet_loaded = self._support_mask(env, robot, forces, min_load_fraction, min_support_time_s).all(dim=1)
+
+        command = env.command_generator.command
+        standing = (command[:, :2].norm(dim=1) <= linear_command_threshold) & (
+            command[:, 2].abs() <= yaw_command_threshold
+        )
+        speed = robot.data.joint_vel[:, asset_cfg.joint_ids].abs()
+        excess = (speed - velocity_deadband).clamp_min(0.0) / velocity_scale
+        return excess.clamp_max(2.0).square().mean(dim=1) * (standing & feet_loaded)
+
 
 def feet_orientation_euler(env: Elf3Env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     asset: Articulation = env.scene[asset_cfg.name]
@@ -597,120 +505,6 @@ def joint_deviation_l1_always(env: BaseEnv | Elf3Env, asset_cfg: SceneEntityCfg 
     return torch.sum(torch.abs(angle), dim=1)  # 移除 zero_flag
 
 
-def joint_target_exp(
-    env: BaseEnv | Elf3Env,
-    std: float = 0.08,
-    target_angle: float | None = None,
-    target_offset: float = 0.0,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Reward selected joints staying close to an absolute target angle or a default-relative offset."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    if target_angle is None:
-        target = asset.data.default_joint_pos[:, asset_cfg.joint_ids] + target_offset
-    else:
-        target = torch.full_like(asset.data.joint_pos[:, asset_cfg.joint_ids], target_angle)
-    error = torch.mean(torch.square(asset.data.joint_pos[:, asset_cfg.joint_ids] - target), dim=1)
-    return torch.exp(-error / std**2)
-
-
-def joint_target_l1(
-    env: BaseEnv | Elf3Env,
-    target_angle: float | None = None,
-    target_offset: float = 0.0,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize selected joints deviating from an absolute target angle or a default-relative offset."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    if target_angle is None:
-        target = asset.data.default_joint_pos[:, asset_cfg.joint_ids] + target_offset
-    else:
-        target = torch.full_like(asset.data.joint_pos[:, asset_cfg.joint_ids], target_angle)
-    return torch.sum(torch.abs(asset.data.joint_pos[:, asset_cfg.joint_ids] - target), dim=1)
-
-
-def stand_joint_target_exp(
-    env: BaseEnv | Elf3Env,
-    std: float = 0.08,
-    target_angle: float | None = None,
-    target_offset: float = 0.0,
-    command_threshold: float = 0.06,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Reward a joint target only while the linear and yaw commands are small."""
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    reward = joint_target_exp(
-        env,
-        std=std,
-        target_angle=target_angle,
-        target_offset=target_offset,
-        asset_cfg=asset_cfg,
-    )
-    return reward * stand_mask
-
-
-def stand_joint_target_l1(
-    env: BaseEnv | Elf3Env,
-    target_angle: float | None = None,
-    target_offset: float = 0.0,
-    command_threshold: float = 0.06,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize joint-target error only while the linear and yaw commands are small."""
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    penalty = joint_target_l1(
-        env,
-        target_angle=target_angle,
-        target_offset=target_offset,
-        asset_cfg=asset_cfg,
-    )
-    return penalty * stand_mask
-
-
-def knee_straight_exp(
-    env: BaseEnv | Elf3Env,
-    std: float = 0.08,
-    target_angle: float | None = None,
-    target_offset: float = 0.0,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Reward knees staying close to an absolute target angle or a default-relative offset."""
-    return joint_target_exp(env, std=std, target_angle=target_angle, target_offset=target_offset, asset_cfg=asset_cfg)
-
-
-def knee_target_l1(
-    env: BaseEnv | Elf3Env,
-    target_angle: float | None = None,
-    target_offset: float = 0.0,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize knee deviation from an absolute target angle or a default-relative offset."""
-    return joint_target_l1(env, target_angle=target_angle, target_offset=target_offset, asset_cfg=asset_cfg)
-
-
-def knee_bend_l2(
-    env: BaseEnv | Elf3Env,
-    allowed_bend: float = 0.03,
-    target_angle: float | None = None,
-    target_offset: float = 0.0,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-) -> torch.Tensor:
-    """Penalize knee flexion beyond an absolute target angle or default-relative target plus a small margin."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    if target_angle is None:
-        target = asset.data.default_joint_pos[:, asset_cfg.joint_ids] + target_offset
-    else:
-        target = torch.full_like(asset.data.joint_pos[:, asset_cfg.joint_ids], target_angle)
-    excessive_bend = torch.clamp(asset.data.joint_pos[:, asset_cfg.joint_ids] - target - allowed_bend, min=0.0)
-    return torch.sum(torch.square(excessive_bend), dim=1)
-
-
 def body_orientation_l2(
     env: BaseEnv | Elf3Env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -727,7 +521,7 @@ def body_orientation_l2(
     """
     asset: Articulation = env.scene[asset_cfg.name]
     # 将重力向量转换到身体部位的坐标系
-    body_orientation = math_utils.quat_rotate_inverse(
+    body_orientation = math_utils.quat_apply_inverse(
         asset.data.body_quat_w[:, asset_cfg.body_ids[0], :], asset.data.GRAVITY_VEC_W
     )
     # 检查水平分量（XY）的大小
@@ -735,7 +529,7 @@ def body_orientation_l2(
 
 def body_orientation_euler(env: Elf3Env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     asset: Articulation = env.scene[asset_cfg.name]
-    body_orientation = math_utils.quat_rotate_inverse(
+    body_orientation = math_utils.quat_apply_inverse(
         asset.data.body_quat_w[:, asset_cfg.body_ids[0], :], asset.data.GRAVITY_VEC_W
     )
     body_euler = get_euler_xyz_tensor(asset.data.body_quat_w[:, asset_cfg.body_ids[0], :])
@@ -744,27 +538,6 @@ def body_orientation_euler(env: Elf3Env, asset_cfg: SceneEntityCfg = SceneEntity
     orientation = torch.exp(-torch.norm(body_orientation[:, :2], dim=1) * 20)
     
     return (quat_mismatch + orientation) / 2.
-
-
-def stand_body_orientation_exp(
-    env: Elf3Env,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
-    command_threshold: float = 0.12,
-) -> torch.Tensor:
-    """Reward upright torso orientation when the command asks the robot to stand."""
-    command = env.command_generator.command
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
-    return body_orientation_euler(env, asset_cfg=asset_cfg) * stand_mask
-
-
-def body_pitch_l2(env: Elf3Env, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
-    """Penalize torso pitch to reduce forward leaning."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    body_euler = get_euler_xyz_tensor(asset.data.body_quat_w[:, asset_cfg.body_ids[0], :])
-    return torch.square(body_euler[:, 1])
-
 
 def feet_stumble(env: BaseEnv | Elf3Env, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """检测脚部是否绊倒（水平力过大）。
@@ -841,7 +614,7 @@ def ankle_action(env: Elf3Env) -> torch.Tensor:
         torch.Tensor: 脚踝动作惩罚，形状为[num_envs]
     """
 
-    return torch.sum(torch.abs(_action_by_joint_ids(env, env.ankle_joint_ids)), dim=1) 
+    return torch.sum(torch.abs(env.action[:, env.ankle_joint_ids]), dim=1) 
 
 
 def hip_roll_action(env: Elf3Env) -> torch.Tensor:
@@ -855,7 +628,7 @@ def hip_roll_action(env: Elf3Env) -> torch.Tensor:
     返回:
         torch.Tensor: 髋关节侧摆动作惩罚，形状为[num_envs]
     """
-    return torch.sum(torch.abs(_action_by_joint_ids(env, [env.left_leg_ids[1], env.right_leg_ids[1]])), dim=1)
+    return torch.sum(torch.abs(env.action[:, [env.left_leg_ids[1], env.right_leg_ids[1]]]), dim=1)
 
 
 def hip_yaw_action(env: Elf3Env) -> torch.Tensor:
@@ -869,26 +642,10 @@ def hip_yaw_action(env: Elf3Env) -> torch.Tensor:
     返回:
         torch.Tensor: 髋关节偏航动作惩罚，形状为[num_envs]
     """
-    return torch.sum(torch.abs(_action_by_joint_ids(env, [env.left_leg_ids[2], env.right_leg_ids[2]])), dim=1)
+    return torch.sum(torch.abs(env.action[:, [env.left_leg_ids[2], env.right_leg_ids[2]]]), dim=1)
 
-def base_feet_x_offset_l2(
-    env: Elf3Env,
-    target_offset: float = 0.0,
-    command_threshold: float = 0.1,
-) -> torch.Tensor:
-    """Penalize fore-aft base offset from the midpoint of the feet."""
-    left_foot = env.robot.data.body_pos_w[:, env.feet_body_ids[0], :]
-    right_foot = env.robot.data.body_pos_w[:, env.feet_body_ids[1], :]
-    feet_midpoint = 0.5 * (left_foot + right_foot)
-    base_to_feet_midpoint = env.robot.data.root_link_pos_w[:, :] - feet_midpoint
-    base_to_feet_midpoint_b = math_utils.quat_apply(
-        math_utils.quat_conjugate(env.robot.data.root_link_quat_w[:, :]), base_to_feet_midpoint
-    )
-    moving = (
-        torch.norm(env.command_generator.command[:, :2], dim=1) + torch.abs(env.command_generator.command[:, 2])
-    ) > command_threshold
-    return torch.square(base_to_feet_midpoint_b[:, 0] - target_offset) * moving.float()
-def feet_y_distance(env: Elf3Env) -> torch.Tensor:
+
+def feet_y_distance(env: Elf3Env, target_distance: float = 0.299) -> torch.Tensor:
     """惩罚脚部Y方向距离偏差（当Y向速度较小时）。
     
     保持双脚在侧向的适当距离，防止步宽过窄或过宽。
@@ -905,8 +662,7 @@ def feet_y_distance(env: Elf3Env) -> torch.Tensor:
     # 转换到身体坐标系
     leftfoot_b = math_utils.quat_apply(math_utils.quat_conjugate(env.robot.data.root_link_quat_w[:, :]), leftfoot)
     rightfoot_b = math_utils.quat_apply(math_utils.quat_conjugate(env.robot.data.root_link_quat_w[:, :]), rightfoot)
-    # 计算Y方向距离与期望值（0.299）的偏差
-    y_distance_b = torch.abs(leftfoot_b[:, 1] - rightfoot_b[:, 1] - 0.299)
+    y_distance_b = torch.abs(leftfoot_b[:, 1] - rightfoot_b[:, 1] - target_distance)
     # 只在Y向速度较小时生效
     y_vel_flag = torch.abs(env.command_generator.command[:, 1]) < 0.1
     return y_distance_b * y_vel_flag
@@ -1077,8 +833,15 @@ def gait_clock_smooth(phase: torch.Tensor, air_ratio: torch.Tensor, delta_t: flo
     return I_frc, I_spd
 
 
-def gait_feet_frc_perio_smooth(env: Elf3Env, delta_t: float = 0.02) -> torch.Tensor:
-    """Penalize foot force during the swing phase of the gait."""
+def _has_motion_command(env: Elf3Env) -> torch.Tensor:
+    # The command sampler writes exact zeros for standing environments.
+    return (env.command_generator.command[:, :3] != 0.0).any(dim=1)
+
+
+def gait_feet_frc_perio_smooth(
+    env: Elf3Env, delta_t: float = 0.02, command_conditioned: bool = False
+) -> torch.Tensor:
+    """Reward unloading the swing foot during locomotion."""
     left_frc_swing_mask = gait_clock_smooth(env.gait_phase[:, 0], env.phase_ratio[:, 0], delta_t)[0]
     right_frc_swing_mask = gait_clock_smooth(env.gait_phase[:, 1], env.phase_ratio[:, 1], delta_t)[0]
     left_frc_score = left_frc_swing_mask * (torch.exp(-25 * torch.square(env.avg_feet_force_per_step[:, 0])))
@@ -1086,10 +849,13 @@ def gait_feet_frc_perio_smooth(env: Elf3Env, delta_t: float = 0.02) -> torch.Ten
     
     # left_frc_score = left_frc_swing_mask * (torch.exp(-100 * torch.square(env.avg_feet_force_per_step[:, 0])))
     # right_frc_score = right_frc_swing_mask * (torch.exp(-100 * torch.square(env.avg_feet_force_per_step[:, 1])))
-    return left_frc_score + right_frc_score
+    reward = left_frc_score + right_frc_score
+    return reward * _has_motion_command(env) if command_conditioned else reward
 
 
-def gait_feet_frc_perio_penalize(env: Elf3Env, delta_t: float = 0.02) -> torch.Tensor:
+def gait_feet_frc_perio_penalize(
+    env: Elf3Env, delta_t: float = 0.02, command_conditioned: bool = False
+) -> torch.Tensor:
     """惩罚步态摆动阶段的足部力量."""
     left_frc_swing_mask = gait_clock_smooth(env.gait_phase[:, 0], env.phase_ratio[:, 0], delta_t)[0]
     right_frc_swing_mask = gait_clock_smooth(env.gait_phase[:, 1], env.phase_ratio[:, 1], delta_t)[0]
@@ -1098,64 +864,23 @@ def gait_feet_frc_perio_penalize(env: Elf3Env, delta_t: float = 0.02) -> torch.T
     left_frc_score = left_frc_swing_mask * (torch.abs(left_force) > 5.0).float()
     right_frc_score = right_frc_swing_mask * (torch.abs(right_force) > 5.0).float()
     
-    return left_frc_score + right_frc_score
+    penalty = left_frc_score + right_frc_score
+    return penalty * _has_motion_command(env) if command_conditioned else penalty
 
 
-def gait_feet_spd_perio_smooth(env: Elf3Env, delta_t: float = 0.02) -> torch.Tensor:
+def gait_feet_spd_perio_smooth(
+    env: Elf3Env, delta_t: float = 0.02, command_conditioned: bool = False
+) -> torch.Tensor:
     """惩罚步态支撑阶段的足部速度."""
     left_spd_support_mask = gait_clock_smooth(env.gait_phase[:, 0], env.phase_ratio[:, 0], delta_t)[1]
     right_spd_support_mask = gait_clock_smooth(env.gait_phase[:, 1], env.phase_ratio[:, 1], delta_t)[1]
-    left_spd_score = left_spd_support_mask * (torch.exp(-200 * torch.square(env.avg_feet_speed_per_step[:, 0])))
-    right_spd_score = right_spd_support_mask * (torch.exp(-200 * torch.square(env.avg_feet_speed_per_step[:, 1])))
-    # left_spd_score = left_spd_support_mask * (torch.exp(-300 * torch.square(env.avg_feet_speed_per_step[:, 0])))
-    # right_spd_score = right_spd_support_mask * (torch.exp(-300 * torch.square(env.avg_feet_speed_per_step[:, 1])))
-    return left_spd_score + right_spd_score
-
-
-def gait_phase_contact_smooth(
-    env: Elf3Env,
-    sensor_cfg: SceneEntityCfg,
-    delta_t: float = 0.03,
-    command_threshold: float = 0.1,
-    contact_threshold: float = 1.0,
-) -> torch.Tensor:
-    """Reward foot contact that matches the configured gait clock."""
-    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    contact_force_z = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, 2]
-    contact = (contact_force_z > contact_threshold).float()
-
-    left_swing, left_stance = gait_clock_smooth(env.gait_phase[:, 0], env.phase_ratio[:, 0], delta_t)
-    right_swing, right_stance = gait_clock_smooth(env.gait_phase[:, 1], env.phase_ratio[:, 1], delta_t)
-    swing = torch.stack((left_swing, right_swing), dim=1)
-    stance = torch.stack((left_stance, right_stance), dim=1)
-
-    contact_match = stance * contact + swing * (1.0 - contact)
-    moving = (
-        torch.norm(env.command_generator.command[:, :2], dim=1) + torch.abs(env.command_generator.command[:, 2])
-    ) > command_threshold
-    return torch.sum(contact_match, dim=1) * moving.float()
-
-
-def gait_swing_height_l2(
-    env: Elf3Env,
-    asset_cfg: SceneEntityCfg,
-    target_height: float = 0.06,
-    delta_t: float = 0.03,
-    command_threshold: float = 0.1,
-) -> torch.Tensor:
-    """Penalize swing-foot height error using the configured gait clock."""
-    asset: Articulation = env.scene[asset_cfg.name]
-    feet_height = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]
-
-    left_swing = gait_clock_smooth(env.gait_phase[:, 0], env.phase_ratio[:, 0], delta_t)[0]
-    right_swing = gait_clock_smooth(env.gait_phase[:, 1], env.phase_ratio[:, 1], delta_t)[0]
-    swing = torch.stack((left_swing, right_swing), dim=1)
-
-    moving = (
-        torch.norm(env.command_generator.command[:, :2], dim=1) + torch.abs(env.command_generator.command[:, 2])
-    ) > command_threshold
-    height_error = torch.square(feet_height - target_height) * swing
-    return torch.sum(height_error, dim=1) * moving.float()
+    foot_scores = torch.exp(-200 * env.avg_feet_speed_per_step.square())
+    gait_score = left_spd_support_mask * foot_scores[:, 0] + right_spd_support_mask * foot_scores[:, 1]
+    if not command_conditioned:
+        return gait_score
+    both_loaded = (env.avg_feet_force_per_step > 5.0).all(dim=1)
+    stand_score = foot_scores.mean(dim=1) * both_loaded
+    return torch.where(_has_motion_command(env), gait_score, stand_score)
 
 
 def gait_feet_frc_support_perio_smooth(env: Elf3Env, delta_t: float = 0.02) -> torch.Tensor:
@@ -1170,17 +895,17 @@ def gait_feet_frc_support_perio_smooth(env: Elf3Env, delta_t: float = 0.02) -> t
 # ==================== 站立稳定性奖励函数 ===================
 
 def stand_still(
-    env: Elf3Env, command_threshold: float = 0.06, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+    env: Elf3Env, command_threshold: float = 0.06, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    command_conditioned: bool = False,
 ) -> torch.Tensor:
-    """Penalize offsets from the default joint positions when linear and yaw commands are very small."""
+    """Penalize offsets from the default joint positions when the command is very small."""
     command = env.command_generator.command
     asset: Articulation = env.scene[asset_cfg.name]
+    # Penalize motion when command is nearly zero.
     angle = asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
-    stand_mask = (
-        torch.linalg.norm(command[:, :2], dim=-1) + torch.abs(command[:, 2]) * 0.25
-    ) < command_threshold
 
-    return torch.sum(torch.abs(angle), dim=1) * stand_mask
+    standing = ~_has_motion_command(env) if command_conditioned else torch.norm(command[:, :2], dim=1) < command_threshold
+    return torch.sum(torch.abs(angle), dim=1) * standing
 
 def idle_when_commanded(
     env: Elf3Env,
@@ -1221,7 +946,7 @@ def idle_when_commanded(
     cmd_magnitude = torch.linalg.norm(cmd_xy, dim=-1)
     
     # 获取实际根速度（偏航坐标系，与 track_lin_vel_xy 使用的相同）
-    vel_yaw = math_utils.quat_rotate_inverse(
+    vel_yaw = math_utils.quat_apply_inverse(
         math_utils.yaw_quat(asset.data.root_quat_w), asset.data.root_lin_vel_w[:, :3]
     )
     vel_magnitude = torch.linalg.norm(vel_yaw[:, :2], dim=-1)

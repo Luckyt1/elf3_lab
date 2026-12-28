@@ -1,0 +1,99 @@
+seed: 42
+device: cuda:0
+num_steps_per_env: 24
+max_iterations: 50000
+empirical_normalization: false
+policy:
+  class_name: ActorCritic
+  init_noise_std: 1.0
+  noise_std_type: scalar
+  actor_hidden_dims:
+  - 512
+  - 256
+  - 128
+  critic_hidden_dims:
+  - 512
+  - 256
+  - 128
+  activation: elu
+algorithm:
+  class_name: AMPPPO
+  num_learning_epochs: 5
+  num_mini_batches: 4
+  learning_rate: 0.001
+  schedule: adaptive
+  gamma: 0.99
+  lam: 0.95
+  entropy_coef: 0.005
+  desired_kl: 0.01
+  max_grad_norm: 1.0
+  value_loss_coef: 1.0
+  use_clipped_value_loss: true
+  clip_param: 0.2
+  normalize_advantage_per_mini_batch: false
+  symmetry_cfg: null
+  rnd_cfg: null
+clip_actions: null
+save_interval: 100
+experiment_name: walk_elf3_modelhand
+run_name: armature_mujoco
+logger: tensorboard
+neptune_project: walk
+wandb_project: walk
+resume: false
+load_run: .*
+load_checkpoint: model_.*.pt
+runner_class_name: AmpOnPolicyRunner
+amp_reward_coef: 0.3
+amp_motion_files:
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/amass_side_step_left__B22.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/amass_side_step_left__B22__mirror_right.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/amass_side_step_right__B23.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/amass_side_step_right__B23__mirror_left.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/arc_walk_left_loop_001__A029.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/arc_walk_left_loop_001__A029__mirror_right.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/neutral_idle_turn_360_001__A103.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/neutral_idle_turn_360_001__A103__mirror_left.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/step_rotate_idle_000_002__A026.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/walk_arc_cw_loop_002__A046.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/walk_arc_cw_loop_002__A046__mirror_ccw.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/walk_backward_loop_001__A022.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/walk_backward_loop_001__A024.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/walk_forward_loop_002__A022.txt
+- /home/cheng/ximenzi/TienKung-Lab/data/elf3_amp_v4/tienkung/WalkandRun/walk_forward_loop_002__A024.txt
+amp_num_preload_transitions: 200000
+amp_task_reward_lerp: 0.6
+amp_discr_hidden_dims:
+- 1024
+- 512
+- 256
+min_normalized_std:
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05
+- 0.05

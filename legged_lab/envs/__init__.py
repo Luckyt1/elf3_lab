@@ -36,12 +36,10 @@ from legged_lab.envs.tienkung.walk_with_sensor_cfg import (
 )
 
 from legged_lab.envs.elf3.elf3_env import Elf3Env
-
 from legged_lab.envs.elf3.walk_cfg import (
     Elf3WalkAgentCfg,
     Elf3WalkFlatEnvCfg,
 )
-from legged_lab.envs.elf3_tang.elf3_env import Elf3Env as Elf3TangEnv
 
 
 from legged_lab.utils.task_registry import task_registry
@@ -57,9 +55,39 @@ task_registry.register(
 
 task_registry.register("walk_elf3", Elf3Env, Elf3WalkFlatEnvCfg(), Elf3WalkAgentCfg())
 
+from legged_lab.envs.xmz.motion import FIXED_ARM_EXPERT as _XMZ_FIXED_ARM_EXPERT
+from legged_lab.envs.xmz.walk_cfg import XmzWalkAgentCfg, XmzWalkCfg
+from legged_lab.envs.xmz.walk_env import XmzEnv
 
-from legged_lab.envs.elf3_tang.walk_cfg import (
-    Elf3WalkTangFlatEnvCfg,
-    Elf3WalkTangAgentCfg,
+if _XMZ_FIXED_ARM_EXPERT.is_dir():
+    task_registry.register("walk_xmz", XmzEnv, XmzWalkCfg(), XmzWalkAgentCfg())
+
+
+from legged_lab.envs.elf3.modelhand_walk_cfg import Elf3ModelHandEnv, Elf3ModelHandWalkAgentCfg, Elf3ModelHandWalkCfg
+
+task_registry.register(
+    "walk_elf3_modelhand", Elf3ModelHandEnv, Elf3ModelHandWalkCfg(), Elf3ModelHandWalkAgentCfg()
 )
-task_registry.register("walk_elf3_tang", Elf3TangEnv, Elf3WalkTangFlatEnvCfg(), Elf3WalkTangAgentCfg())
+
+
+from legged_lab.envs.gl_165.stand_urdf import URDF as _GL165_URDF
+
+if _GL165_URDF.is_file():
+    from legged_lab.envs.gl_165.stand_cfg import Gl165StandAgentCfg
+    from legged_lab.envs.gl_165.stand_urdf import Gl165UrdfStandCfg, Gl165UrdfStandEnv
+    from legged_lab.envs.gl_165.walk_urdf import Gl165UrdfWalkCfg, Gl165UrdfWalkEnv
+    from legged_lab.envs.gl_165.xmz_profile import Gl165XmzAgentCfg, Gl165XmzCfg, Gl165XmzEnv, Gl165XmzStandCfg
+
+    task_registry.register(
+        "stand_gl165_urdf_ppo", Gl165UrdfStandEnv, Gl165UrdfStandCfg(),
+        Gl165StandAgentCfg(experiment_name="stand_gl165_urdf_ppo"),
+    )
+    task_registry.register(
+        "walk_gl165_urdf_ppo", Gl165UrdfWalkEnv, Gl165UrdfWalkCfg(),
+        Gl165StandAgentCfg(experiment_name="walk_gl165_urdf_ppo"),
+    )
+    task_registry.register("walk_gl165_xmz_ppo", Gl165XmzEnv, Gl165XmzCfg(), Gl165XmzAgentCfg())
+    task_registry.register(
+        "stand_gl165_xmz_ppo", Gl165XmzEnv, Gl165XmzStandCfg(),
+        Gl165XmzAgentCfg(experiment_name="stand_gl165_xmz_ppo"),
+    )

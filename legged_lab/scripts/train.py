@@ -82,12 +82,17 @@ def train():
         env_cfg.scene.seed = seed
         agent_cfg.seed = seed
 
-    env = env_class(env_cfg, args_cli.headless)
-
     log_root_path = os.path.join("logs", agent_cfg.experiment_name)
     log_root_path = os.path.abspath(log_root_path)
     print(f"[INFO] Logging experiment in directory: {log_root_path}")
 
+    resume_path = None
+    if agent_cfg.resume:
+        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+        if env_class_name == "walk_xmz":
+            cli_args.restore_xmz_observation_layout(env_cfg, resume_path)
+
+    env = env_class(env_cfg, args_cli.headless)
     log_dir = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if agent_cfg.run_name:
         log_dir += f"_{agent_cfg.run_name}"
@@ -95,12 +100,14 @@ def train():
     runner_class: OnPolicyRunner | AmpOnPolicyRunner = eval(agent_cfg.runner_class_name)
     runner = runner_class(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
 
-    if agent_cfg.resume:
-        # get path to previous checkpoint
-        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+    if resume_path is not None:
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
-        # load previously trained model
         runner.load(resume_path)
+        if env_class_name in ("stand_gl165_urdf_ppo", "walk_gl165_urdf_ppo"):
+            runner.current_learning_iteration += 1
+            runner.alg.learning_rate = runner.alg.optimizer.param_groups[0]["lr"]
+            print(f"[GL-165] Resuming at iteration {runner.current_learning_iteration}, "
+                  f"adaptive learning rate {runner.alg.learning_rate:.6g}.", flush=True)
 
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)

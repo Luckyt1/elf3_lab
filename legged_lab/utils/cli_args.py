@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import argparse
 import random
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+import yaml
 
 if TYPE_CHECKING:
     from legged_lab.envs.base.base_env_config import BaseAgentConfig
@@ -78,3 +81,12 @@ def update_rsl_rl_cfg(agent_cfg: BaseAgentConfig, args_cli: argparse.Namespace):
         agent_cfg.neptune_project = args_cli.log_project_name
 
     return agent_cfg
+
+
+def restore_xmz_observation_layout(env_cfg, checkpoint_path):
+    """Match the environment to the actor and discriminator in a saved XMZ run."""
+    saved_env = Path(checkpoint_path).parent / "params/env.yaml"
+    if saved_env.is_file():
+        saved_config = yaml.load(saved_env.read_text(), Loader=yaml.BaseLoader)
+        env_cfg.observe_arm_joints = saved_config.get("observe_arm_joints", "true") == "true"
+        env_cfg.amp_include_arms = saved_config.get("amp_include_arms", "true") == "true"

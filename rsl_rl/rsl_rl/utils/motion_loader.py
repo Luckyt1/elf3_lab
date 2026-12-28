@@ -24,16 +24,13 @@ import torch
 
 
 class AMPLoader:
-    # Cropped ELF3 AMP observation: waist + legs, no arms/hands.
-    JOINT_POS_SIZE = 15
+    # JOINT_POS_SIZE = 20
+    JOINT_POS_SIZE = 29
 
-    JOINT_VEL_SIZE = 15
+    # JOINT_VEL_SIZE = 20
+    JOINT_VEL_SIZE = 29
 
-    END_EFFECTOR_POS_SIZE = 6
-
-    RAW_JOINT_POS_SIZE = 29
-    RAW_JOINT_VEL_SIZE = 29
-    RAW_END_EFFECTOR_POS_SIZE = 12
+    END_EFFECTOR_POS_SIZE = 12
 
     JOINT_POSE_START_IDX = 0
     JOINT_POSE_END_IDX = JOINT_POSE_START_IDX + JOINT_POS_SIZE
@@ -44,19 +41,6 @@ class AMPLoader:
     END_POS_START_IDX = JOINT_VEL_END_IDX
     END_POS_END_IDX = END_POS_START_IDX + END_EFFECTOR_POS_SIZE
 
-    RAW_JOINT_POSE_START_IDX = 0
-    RAW_JOINT_POSE_END_IDX = RAW_JOINT_POSE_START_IDX + RAW_JOINT_POS_SIZE
-    RAW_JOINT_VEL_START_IDX = RAW_JOINT_POSE_END_IDX
-    RAW_JOINT_VEL_END_IDX = RAW_JOINT_VEL_START_IDX + RAW_JOINT_VEL_SIZE
-    RAW_END_POS_START_IDX = RAW_JOINT_VEL_END_IDX
-    RAW_END_POS_END_IDX = RAW_END_POS_START_IDX + RAW_END_EFFECTOR_POS_SIZE
-
-    AMP_KEEP_INDICES = (
-        list(range(14, 29))  # waist, right leg, left leg joint positions
-        + list(range(43, 58))  # waist, right leg, left leg joint velocities
-        + list(range(64, 70))  # left foot, right foot positions
-    )
-
     def __init__(
         self,
         device,
@@ -65,13 +49,16 @@ class AMPLoader:
         preload_transitions=False,
         num_preload_transitions=1000000,
         motion_files=glob.glob("datasets/motion_amp_expert/*"),
+        observation_indices=None,
     ):
         """Expert dataset provides AMP observations from Dog mocap dataset.
 
         time_between_frames: Amount of time in seconds between transition.
+        observation_indices: Optional columns to retain from the original AMP frames.
         """
         self.device = device
         self.time_between_frames = time_between_frames
+        self.observation_indices = observation_indices
 
         # Values to store for each trajectory.
         self.trajectories = []
@@ -88,13 +75,12 @@ class AMPLoader:
             with open(motion_file) as f:
                 motion_json = json.load(f)
                 motion_data = np.array(motion_json["Frames"])
-                motion_data = self._select_amp_features(motion_data)
-                self.trajectories.append(
-                    torch.tensor(motion_data, dtype=torch.float32, device=device)
-                )
-                self.trajectories_full.append(
-                    torch.tensor(motion_data, dtype=torch.float32, device=device)
-                )
+                observations = motion_data[:, : AMPLoader.END_POS_END_IDX]
+                if self.observation_indices is not None:
+                    observations = observations[:, self.observation_indices]
+                frames = torch.tensor(observations, dtype=torch.float32, device=device)
+                self.trajectories.append(frames)
+                self.trajectories_full.append(frames)
                 self.trajectory_idxs.append(i)
                 self.trajectory_weights.append(float(motion_json["MotionWeight"]))
                 frame_duration = float(motion_json["FrameDuration"])
@@ -124,12 +110,6 @@ class AMPLoader:
             print("Finished preloading")
 
         self.all_trajectories_full = torch.vstack(self.trajectories_full)
-
-    @staticmethod
-    def _select_amp_features(motion_data):
-        if motion_data.shape[1] >= AMPLoader.RAW_END_POS_END_IDX:
-            return motion_data[:, AMPLoader.AMP_KEEP_INDICES]
-        return motion_data
 
     def weighted_traj_idx_sample(self):
         """Get traj idx via weighted sampling."""
@@ -193,6 +173,8 @@ class AMPLoader:
         frame_start = self.trajectories_full[traj_idx][idx_low]
         frame_end = self.trajectories_full[traj_idx][idx_high]
         blend = p * n - idx_low
+        if self.observation_indices is not None:
+            return self.slerp(frame_start, frame_end, blend)
         return self.blend_frame_pose(frame_start, frame_end, blend)
 
     def get_full_frame_at_time_batch(self, traj_idxs, times):
@@ -200,7 +182,7 @@ class AMPLoader:
         n = self.trajectory_num_frames[traj_idxs]
         idx_low, idx_high = np.floor(p * n).astype(np.int64), np.ceil(p * n).astype(np.int64)
         all_frame_amp_starts = torch.zeros(len(traj_idxs), self.observation_dim, device=self.device)
-        all_frame_amp_ends = torch.zeros(len(traj_idxs), self.observation_dim, device=self.device)
+        all_frame_amp_ends = torch.zeros_like(all_frame_amp_starts)
         for traj_idx in set(traj_idxs):
             trajectory = self.trajectories_full[traj_idx]
             traj_mask = traj_idxs == traj_idx
@@ -246,13 +228,11 @@ class AMPLoader:
 
         joints0, joints1 = AMPLoader.get_joint_pose(frame0), AMPLoader.get_joint_pose(frame1)
         joint_vel_0, joint_vel_1 = AMPLoader.get_joint_vel(frame0), AMPLoader.get_joint_vel(frame1)
-        end_pos_0, end_pos_1 = AMPLoader.get_end_pos(frame0), AMPLoader.get_end_pos(frame1)
 
         blend_joint_q = self.slerp(joints0, joints1, blend)
         blend_joints_vel = self.slerp(joint_vel_0, joint_vel_1, blend)
-        blend_end_pos = self.slerp(end_pos_0, end_pos_1, blend)
 
-        return torch.cat([blend_joint_q, blend_joints_vel, blend_end_pos])
+        return torch.cat([blend_joint_q, blend_joints_vel])
 
     def feed_forward_generator(self, num_mini_batch, mini_batch_size):
         """Generates a batch of AMP transitions."""

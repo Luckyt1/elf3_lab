@@ -84,8 +84,17 @@ class AmpOnPolicyRunner:
 
         # evaluate the policy class
         policy_class = eval(self.policy_cfg.pop("class_name"))
+        policy_kwargs = self.policy_cfg.copy()
+        policy_action_indices = getattr(self.env, "policy_action_indices", None)
+        num_policy_actions = self.env.num_actions
+        if policy_action_indices is not None:
+            if policy_class is not ActorCritic:
+                raise ValueError("Restricted policy actions require ActorCritic")
+            policy_kwargs["policy_action_indices"] = policy_action_indices
+            num_policy_actions = len(policy_action_indices)
+            print(f"Sampling {num_policy_actions} policy actions in a {self.env.num_actions}-joint control layout")
         policy: ActorCritic | ActorCriticRecurrent | StudentTeacher | StudentTeacherRecurrent = policy_class(
-            num_obs, num_privileged_obs, self.env.num_actions, **self.policy_cfg
+            num_obs, num_privileged_obs, self.env.num_actions, **policy_kwargs
         ).to(self.device)
 
         # resolve dimension of rnd gated state
@@ -107,13 +116,20 @@ class AmpOnPolicyRunner:
             self.alg_cfg["symmetry_cfg"]["_env"] = env
 
         # init amp loader
+        amp_indices = getattr(self.env, "amp_observation_indices", None)
         amp_data = AMPLoader(
             device,
             time_between_frames=self.env.step_dt,
             preload_transitions=True,
             num_preload_transitions=train_cfg["amp_num_preload_transitions"],
             motion_files=train_cfg["amp_motion_files"],
+            observation_indices=amp_indices,
         )
+        if amp_indices is not None:
+            amp_dim = self.env.get_amp_obs_for_expert_trans().shape[-1]
+            if amp_dim != amp_data.observation_dim:
+                raise ValueError(f"AMP policy and expert feature counts differ: {amp_dim} and {amp_data.observation_dim}")
+            print(f"AMP features per frame: {amp_dim}")
         amp_normalizer = Normalizer(amp_data.observation_dim)
         discriminator = Discriminator(
             amp_data.observation_dim * 2,
@@ -126,10 +142,6 @@ class AmpOnPolicyRunner:
 
         # initialize algorithm
         alg_class = eval(self.alg_cfg.pop("class_name"))
-        if 'optimizer' in self.alg_cfg:
-            del self.alg_cfg['optimizer']
-        if 'share_cnn_encoders' in self.alg_cfg:
-            del self.alg_cfg['share_cnn_encoders']
         self.alg: AMPPPO = alg_class(
             policy,
             discriminator,
@@ -161,7 +173,7 @@ class AmpOnPolicyRunner:
             self.num_steps_per_env,
             [num_obs],
             [num_privileged_obs],
-            [self.env.num_actions],
+            [num_policy_actions],
         )
 
         # Decide whether to disable logging
@@ -241,9 +253,6 @@ class AmpOnPolicyRunner:
         start_iter = self.current_learning_iteration
         tot_iter = start_iter + num_learning_iterations
         for it in range(start_iter, tot_iter):
-            if hasattr(self.env, "learning_iteration"):
-                self.env.learning_iteration = it
-                self.env.learning_iteration_dt = self.num_steps_per_env * self.env.step_dt
             start = time.time()
             # Rollout
             with torch.inference_mode():
@@ -272,7 +281,9 @@ class AmpOnPolicyRunner:
                     # Account for terminal state transitions
                     next_amp_obs_with_term = torch.clone(next_amp_obs)
                     reset_env_ids = self.env.reset_env_ids
-                    terminal_amp_states = self.env.get_amp_obs_for_expert_trans()[reset_env_ids]
+                    terminal_amp_states = infos.get("terminal_amp_states")
+                    if terminal_amp_states is None:
+                        terminal_amp_states = next_amp_obs[reset_env_ids]
                     next_amp_obs_with_term[reset_env_ids] = terminal_amp_states
 
                     rewards = self.alg.discriminator.predict_amp_reward(
